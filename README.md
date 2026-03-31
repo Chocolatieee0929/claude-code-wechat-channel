@@ -121,6 +121,7 @@ Codex 会话命令：
 - **日志**: 详细会话内容记录在 `~/.codex-wechat-bridge/logs/` 下的 JSONL 日志文件
 - **附件处理**: Codex 模式会将收到的 `.docx` 保存到 `~/.codex-wechat-bridge/attachments/`，并自动提取正文供模型参考
 - **附件日志**: 日志只记录附件文件名与保存路径，不记录附件正文
+- **文件协议调试**: 当前已兼容 `cdn_url` 和 `encrypt_query_param` 两种媒体引用字段，并会记录附件元信息键名用于排查微信文件协议差异
 
 ## 注意事项
 

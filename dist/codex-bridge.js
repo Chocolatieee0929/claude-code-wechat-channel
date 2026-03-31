@@ -1087,14 +1087,20 @@ function decryptAesEcb(data, keyBase64) {
   decipher.setAutoPadding(true);
   return Buffer.concat([decipher.update(data), decipher.final()]);
 }
-function resolveWechatCdnUrl(cdnUrl) {
-  if (/^https?:\/\//.test(cdnUrl)) {
-    return cdnUrl;
+function resolveWechatCdnUrl(params) {
+  if (params.cdnUrl) {
+    if (/^https?:\/\//.test(params.cdnUrl)) {
+      return params.cdnUrl;
+    }
+    return new URL(params.cdnUrl.replace(/^\//, ""), `${CDN_BASE_URL}/`).toString();
   }
-  return new URL(cdnUrl.replace(/^\//, ""), `${CDN_BASE_URL}/`).toString();
+  if (params.encryptQueryParam) {
+    return `${CDN_BASE_URL}?${params.encryptQueryParam.replace(/^\?/, "")}`;
+  }
+  throw new Error("missing CDN reference");
 }
-async function downloadAndDecryptMedia(cdnUrl, aesKeyBase64) {
-  const res = await fetch(resolveWechatCdnUrl(cdnUrl), {
+async function downloadAndDecryptMedia(mediaRef, aesKeyBase64) {
+  const res = await fetch(resolveWechatCdnUrl(mediaRef), {
     signal: AbortSignal.timeout(30000)
   });
   if (!res.ok)
@@ -1626,19 +1632,22 @@ async function buildAttachmentContext(chatKey, extracted, fileItem) {
   if (!lowerName.endsWith(".docx")) {
     appendLogLine("codex-bridge", "info", "attachment_skipped", {
       file_name: fileName,
-      reason: "unsupported_extension"
+      reason: "unsupported_extension",
+      item_keys: Object.keys(fileItem)
     });
     return {
       summary: `\u7528\u6237\u53D1\u9001\u4E86\u6587\u4EF6 ${fileName}\uFF0C\u5F53\u524D\u6865\u63A5\u4EC5\u81EA\u52A8\u63D0\u53D6 .docx \u6B63\u6587\u3002`
     };
   }
-  if (!fileItem.cdn_url || !fileItem.aes_key) {
+  if (!fileItem.cdn_url && !fileItem.encrypt_query_param || !fileItem.aes_key) {
     appendLogLine("codex-bridge", "error", "attachment_missing_fields", {
       file_name: fileName,
       has_cdn_url: Boolean(fileItem.cdn_url),
+      has_encrypt_query_param: Boolean(fileItem.encrypt_query_param),
       has_aes_key: Boolean(fileItem.aes_key),
       has_media_id: Boolean(fileItem.media_id),
-      file_size: fileItem.file_size ?? null
+      file_size: fileItem.file_size ?? null,
+      item_keys: Object.keys(fileItem)
     });
     return {
       summary: `\u7528\u6237\u53D1\u9001\u4E86 docx \u6587\u4EF6 ${fileName}\uFF0C\u4F46\u5FAE\u4FE1\u672A\u63D0\u4F9B\u5B8C\u6574\u4E0B\u8F7D\u4FE1\u606F\u3002`
@@ -1655,7 +1664,10 @@ async function buildAttachmentContext(chatKey, extracted, fileItem) {
     };
   }
   try {
-    const buffer = await downloadAndDecryptMedia(fileItem.cdn_url, fileItem.aes_key);
+    const buffer = await downloadAndDecryptMedia({
+      cdnUrl: fileItem.cdn_url,
+      encryptQueryParam: fileItem.encrypt_query_param
+    }, fileItem.aes_key);
     const extractedText = extractDocxTextFromBuffer(buffer, path4.basename(fileName));
     const saved = saveAttachmentFiles({
       chatKey,
@@ -1679,9 +1691,11 @@ async function buildAttachmentContext(chatKey, extracted, fileItem) {
     appendLogLine("codex-bridge", "error", "attachment_extract_failed", {
       file_name: fileName,
       has_cdn_url: Boolean(fileItem.cdn_url),
+      has_encrypt_query_param: Boolean(fileItem.encrypt_query_param),
       has_aes_key: Boolean(fileItem.aes_key),
       has_media_id: Boolean(fileItem.media_id),
       file_size: fileItem.file_size ?? null,
+      item_keys: Object.keys(fileItem),
       error: String(err)
     });
     return {

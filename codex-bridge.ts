@@ -502,19 +502,22 @@ async function buildAttachmentContext(
     appendLogLine("codex-bridge", "info", "attachment_skipped", {
       file_name: fileName,
       reason: "unsupported_extension",
+      item_keys: Object.keys(fileItem),
     });
     return {
       summary: `用户发送了文件 ${fileName}，当前桥接仅自动提取 .docx 正文。`,
     };
   }
 
-  if (!fileItem.cdn_url || !fileItem.aes_key) {
+  if ((!fileItem.cdn_url && !fileItem.encrypt_query_param) || !fileItem.aes_key) {
     appendLogLine("codex-bridge", "error", "attachment_missing_fields", {
       file_name: fileName,
       has_cdn_url: Boolean(fileItem.cdn_url),
+      has_encrypt_query_param: Boolean(fileItem.encrypt_query_param),
       has_aes_key: Boolean(fileItem.aes_key),
       has_media_id: Boolean(fileItem.media_id),
       file_size: fileItem.file_size ?? null,
+      item_keys: Object.keys(fileItem),
     });
     return {
       summary: `用户发送了 docx 文件 ${fileName}，但微信未提供完整下载信息。`,
@@ -533,7 +536,10 @@ async function buildAttachmentContext(
   }
 
   try {
-    const buffer = await downloadAndDecryptMedia(fileItem.cdn_url, fileItem.aes_key);
+    const buffer = await downloadAndDecryptMedia({
+      cdnUrl: fileItem.cdn_url,
+      encryptQueryParam: fileItem.encrypt_query_param,
+    }, fileItem.aes_key);
     const extractedText = extractDocxTextFromBuffer(buffer, path.basename(fileName));
     const saved = saveAttachmentFiles({
       chatKey,
@@ -557,9 +563,11 @@ async function buildAttachmentContext(
     appendLogLine("codex-bridge", "error", "attachment_extract_failed", {
       file_name: fileName,
       has_cdn_url: Boolean(fileItem.cdn_url),
+      has_encrypt_query_param: Boolean(fileItem.encrypt_query_param),
       has_aes_key: Boolean(fileItem.aes_key),
       has_media_id: Boolean(fileItem.media_id),
       file_size: fileItem.file_size ?? null,
+      item_keys: Object.keys(fileItem),
       error: String(err),
     });
     return {

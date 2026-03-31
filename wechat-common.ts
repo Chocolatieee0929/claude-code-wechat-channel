@@ -63,6 +63,7 @@ export interface TextItem {
 export interface ImageItem {
   aes_key?: string;
   cdn_url?: string;
+  encrypt_query_param?: string;
   width?: number;
   height?: number;
   media_id?: string;
@@ -72,6 +73,7 @@ export interface VoiceItem {
   text?: string;
   aes_key?: string;
   cdn_url?: string;
+  encrypt_query_param?: string;
   duration_ms?: number;
 }
 
@@ -80,12 +82,14 @@ export interface FileItem {
   file_size?: number;
   aes_key?: string;
   cdn_url?: string;
+  encrypt_query_param?: string;
   media_id?: string;
 }
 
 export interface VideoItem {
   aes_key?: string;
   cdn_url?: string;
+  encrypt_query_param?: string;
   duration_ms?: number;
   thumb_cdn_url?: string;
   media_id?: string;
@@ -146,18 +150,30 @@ export function encryptAesEcb(data: Buffer, key: Buffer): Buffer {
   return Buffer.concat([cipher.update(data), cipher.final()]);
 }
 
-export function resolveWechatCdnUrl(cdnUrl: string): string {
-  if (/^https?:\/\//.test(cdnUrl)) {
-    return cdnUrl;
+export function resolveWechatCdnUrl(params: {
+  cdnUrl?: string;
+  encryptQueryParam?: string;
+}): string {
+  if (params.cdnUrl) {
+    if (/^https?:\/\//.test(params.cdnUrl)) {
+      return params.cdnUrl;
+    }
+    return new URL(params.cdnUrl.replace(/^\//, ""), `${CDN_BASE_URL}/`).toString();
   }
-  return new URL(cdnUrl.replace(/^\//, ""), `${CDN_BASE_URL}/`).toString();
+  if (params.encryptQueryParam) {
+    return `${CDN_BASE_URL}?${params.encryptQueryParam.replace(/^\?/, "")}`;
+  }
+  throw new Error("missing CDN reference");
 }
 
 export async function downloadAndDecryptMedia(
-  cdnUrl: string,
+  mediaRef: {
+    cdnUrl?: string;
+    encryptQueryParam?: string;
+  },
   aesKeyBase64: string,
 ): Promise<Buffer> {
-  const res = await fetch(resolveWechatCdnUrl(cdnUrl), {
+  const res = await fetch(resolveWechatCdnUrl(mediaRef), {
     signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) throw new Error(`CDN download failed: ${res.status}`);
