@@ -5,7 +5,8 @@
  *
  * Usage:
  *   npx claude-code-wechat-channel setup   — WeChat QR login
- *   npx claude-code-wechat-channel start   — Start channel server (used by .mcp.json)
+ *   npx claude-code-wechat-channel start   — Start Claude channel server (used by .mcp.json)
+ *   npx claude-code-wechat-channel start-codex — Start WeChat -> Codex bridge
  *   npx claude-code-wechat-channel install — Write .mcp.json to current directory
  */
 
@@ -89,8 +90,10 @@ function help() {
 
   Commands:
     setup     WeChat QR login (scan to authenticate)
-    start     Start the channel MCP server
-    install   Write .mcp.json to current directory
+    start     Start the Claude channel MCP server
+    start-codex
+              Start the WeChat -> Codex bridge
+    install   Write .mcp.json to current directory (Claude mode)
     help      Show this help message
 `);
 }
@@ -103,6 +106,9 @@ switch (command) {
     break;
   case "start":
     runScript("wechat-channel.js");
+    break;
+  case "start-codex":
+    runScript("codex-bridge.js");
     break;
   case "install":
     install();

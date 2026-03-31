@@ -23,23 +23,42 @@ import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import {
+  apiFetch,
+  type AccountData,
+  CHANNEL_VERSION,
+  CREDENTIALS_DIR,
+  CREDENTIALS_FILE,
+  type ExtractedContent,
+  extractContent,
+  DEFAULT_BASE_URL,
+  type FileItem,
+  fetchQRCode,
+  type GetUpdatesResp,
+  type ImageItem,
+  loadCredentials,
+  LONG_POLL_TIMEOUT_MS,
+  MSG_ITEM_FILE,
+  MSG_ITEM_IMAGE,
+  MSG_ITEM_TEXT,
+  MSG_ITEM_VIDEO,
+  MSG_ITEM_VOICE,
+  MSG_STATE_FINISH,
+  MSG_TYPE_BOT,
+  MSG_TYPE_USER,
+  normalizeWechatId,
+  pollQRStatus,
+  saveCredentials,
+  type VideoItem,
+  type WeixinMessage,
+} from "./wechat-common.ts";
+import { appendLogLine } from "./file-logger.ts";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
 const CHANNEL_NAME = "wechat";
-const CHANNEL_VERSION = "0.2.0";
-const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 const CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
-const BOT_TYPE = "3";
-const CREDENTIALS_DIR = path.join(
-  process.env.HOME || "~",
-  ".claude",
-  "channels",
-  "wechat",
-);
-const CREDENTIALS_FILE = path.join(CREDENTIALS_DIR, "account.json");
 
-const LONG_POLL_TIMEOUT_MS = 35_000;
 const MAX_CONSECUTIVE_FAILURES = 3;
 const BACKOFF_DELAY_MS = 30_000;
 const RETRY_DELAY_MS = 2_000;
@@ -47,93 +66,13 @@ const RETRY_DELAY_MS = 2_000;
 // ── Logging (stderr only — stdout is MCP stdio) ─────────────────────────────
 
 function log(msg: string) {
+  appendLogLine("wechat-channel", "info", msg);
   process.stderr.write(`[wechat-channel] ${msg}\n`);
 }
 
 function logError(msg: string) {
+  appendLogLine("wechat-channel", "error", msg);
   process.stderr.write(`[wechat-channel] ERROR: ${msg}\n`);
-}
-
-// ── Credentials ──────────────────────────────────────────────────────────────
-
-type AccountData = {
-  token: string;
-  baseUrl: string;
-  accountId: string;
-  userId?: string;
-  savedAt: string;
-};
-
-function loadCredentials(): AccountData | null {
-  try {
-    if (!fs.existsSync(CREDENTIALS_FILE)) return null;
-    return JSON.parse(fs.readFileSync(CREDENTIALS_FILE, "utf-8"));
-  } catch {
-    return null;
-  }
-}
-
-function saveCredentials(data: AccountData): void {
-  fs.mkdirSync(CREDENTIALS_DIR, { recursive: true });
-  fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(data, null, 2), "utf-8");
-  try {
-    fs.chmodSync(CREDENTIALS_FILE, 0o600);
-  } catch {
-    // best-effort
-  }
-}
-
-// ── WeChat ilink API helpers ──────────────────────────────────────────────────
-
-function randomWechatUin(): string {
-  const uint32 = crypto.randomBytes(4).readUInt32BE(0);
-  return Buffer.from(String(uint32), "utf-8").toString("base64");
-}
-
-function buildHeaders(token?: string, body?: string): Record<string, string> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    AuthorizationType: "ilink_bot_token",
-    "X-WECHAT-UIN": randomWechatUin(),
-  };
-  if (body) {
-    headers["Content-Length"] = String(Buffer.byteLength(body, "utf-8"));
-  }
-  if (token?.trim()) {
-    headers.Authorization = `Bearer ${token.trim()}`;
-  }
-  return headers;
-}
-
-async function apiFetch(params: {
-  baseUrl: string;
-  endpoint: string;
-  body: string;
-  token?: string;
-  timeoutMs: number;
-}): Promise<string> {
-  const base = params.baseUrl.endsWith("/")
-    ? params.baseUrl
-    : `${params.baseUrl}/`;
-  const url = new URL(params.endpoint, base).toString();
-  const headers = buildHeaders(params.token, params.body);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), params.timeoutMs);
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: params.body,
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    const text = await res.text();
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${text}`);
-    return text;
-  } catch (err) {
-    clearTimeout(timer);
-    throw err;
-  }
 }
 
 // ── AES-128-ECB crypto (for CDN media) ───────────────────────────────────────
@@ -278,60 +217,6 @@ async function showTypingIndicator(
   }
 }
 
-// ── QR Login ─────────────────────────────────────────────────────────────────
-
-interface QRCodeResponse {
-  qrcode: string;
-  qrcode_img_content: string;
-}
-
-interface QRStatusResponse {
-  status: "wait" | "scaned" | "confirmed" | "expired";
-  bot_token?: string;
-  ilink_bot_id?: string;
-  baseurl?: string;
-  ilink_user_id?: string;
-}
-
-async function fetchQRCode(baseUrl: string): Promise<QRCodeResponse> {
-  const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
-  const url = new URL(
-    `ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent(BOT_TYPE)}`,
-    base,
-  );
-  const res = await fetch(url.toString());
-  if (!res.ok) throw new Error(`QR fetch failed: ${res.status}`);
-  return (await res.json()) as QRCodeResponse;
-}
-
-async function pollQRStatus(
-  baseUrl: string,
-  qrcode: string,
-): Promise<QRStatusResponse> {
-  const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
-  const url = new URL(
-    `ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcode)}`,
-    base,
-  );
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 35_000);
-  try {
-    const res = await fetch(url.toString(), {
-      headers: { "iLink-App-ClientVersion": "1" },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error(`QR status failed: ${res.status}`);
-    return (await res.json()) as QRStatusResponse;
-  } catch (err) {
-    clearTimeout(timer);
-    if (err instanceof Error && err.name === "AbortError") {
-      return { status: "wait" };
-    }
-    throw err;
-  }
-}
-
 async function doQRLogin(baseUrl: string): Promise<AccountData | null> {
   log("正在获取微信登录二维码...");
   const qrResp = await fetchQRCode(baseUrl);
@@ -397,165 +282,6 @@ async function doQRLogin(baseUrl: string): Promise<AccountData | null> {
   }
 
   log("登录超时");
-  return null;
-}
-
-// ── WeChat Message Types ──────────────────────────────────────────────────────
-
-const MSG_TYPE_USER = 1;
-const MSG_TYPE_BOT = 2;
-const MSG_STATE_FINISH = 2;
-
-const MSG_ITEM_TEXT = 1;
-const MSG_ITEM_IMAGE = 2;
-const MSG_ITEM_VOICE = 3;
-const MSG_ITEM_FILE = 4;
-const MSG_ITEM_VIDEO = 5;
-
-interface TextItem {
-  text?: string;
-}
-
-interface ImageItem {
-  aes_key?: string;       // base64, AES-128-ECB key
-  cdn_url?: string;
-  width?: number;
-  height?: number;
-  media_id?: string;
-}
-
-interface VoiceItem {
-  text?: string;          // server-side speech-to-text transcript
-  aes_key?: string;
-  cdn_url?: string;
-  duration_ms?: number;
-}
-
-interface FileItem {
-  file_name?: string;
-  file_size?: number;
-  aes_key?: string;
-  cdn_url?: string;
-  media_id?: string;
-}
-
-interface VideoItem {
-  aes_key?: string;
-  cdn_url?: string;
-  duration_ms?: number;
-  thumb_cdn_url?: string;
-  media_id?: string;
-}
-
-interface RefMessage {
-  message_item?: MessageItem;
-  title?: string;
-}
-
-interface MessageItem {
-  type?: number;
-  text_item?: TextItem;
-  image_item?: ImageItem;
-  voice_item?: VoiceItem;
-  file_item?: FileItem;
-  video_item?: VideoItem;
-  ref_msg?: RefMessage;
-}
-
-interface WeixinMessage {
-  from_user_id?: string;
-  to_user_id?: string;
-  client_id?: string;
-  session_id?: string;
-  group_id?: string;       // present for group chat messages
-  message_type?: number;
-  message_state?: number;
-  item_list?: MessageItem[];
-  context_token?: string;
-  create_time_ms?: number;
-}
-
-interface GetUpdatesResp {
-  ret?: number;
-  errcode?: number;
-  errmsg?: string;
-  msgs?: WeixinMessage[];
-  get_updates_buf?: string;
-  longpolling_timeout_ms?: number;
-}
-
-// ── Message content extraction ────────────────────────────────────────────────
-
-type ExtractedContent = {
-  text: string;
-  msgType: "text" | "voice" | "image" | "file" | "video" | "unknown";
-  mediaItem?: ImageItem | FileItem | VideoItem;
-};
-
-function extractContent(msg: WeixinMessage): ExtractedContent | null {
-  if (!msg.item_list?.length) return null;
-
-  for (const item of msg.item_list) {
-    switch (item.type) {
-      case MSG_ITEM_TEXT: {
-        if (!item.text_item?.text) continue;
-        let text = item.text_item.text;
-        if (item.ref_msg?.title) {
-          text = `[引用: ${item.ref_msg.title}]\n${text}`;
-        }
-        return { text, msgType: "text" };
-      }
-
-      case MSG_ITEM_VOICE: {
-        // Always prefer the server-provided transcript; fall back to placeholder
-        const transcript = item.voice_item?.text;
-        if (transcript) {
-          return { text: `[语音转文字] ${transcript}`, msgType: "voice" };
-        }
-        return { text: "[语音消息（无文字转录）]", msgType: "voice" };
-      }
-
-      case MSG_ITEM_IMAGE: {
-        const img = item.image_item;
-        const dims = img?.width && img?.height
-          ? ` (${img.width}×${img.height})`
-          : "";
-        return {
-          text: `[图片${dims}]`,
-          msgType: "image",
-          mediaItem: img,
-        };
-      }
-
-      case MSG_ITEM_FILE: {
-        const f = item.file_item;
-        const name = f?.file_name ? ` "${f.file_name}"` : "";
-        const size = f?.file_size
-          ? ` (${(f.file_size / 1024).toFixed(1)} KB)`
-          : "";
-        return {
-          text: `[文件${name}${size}]`,
-          msgType: "file",
-          mediaItem: f,
-        };
-      }
-
-      case MSG_ITEM_VIDEO: {
-        const v = item.video_item;
-        const dur = v?.duration_ms
-          ? ` (${(v.duration_ms / 1000).toFixed(1)}s)`
-          : "";
-        return {
-          text: `[视频${dur}]`,
-          msgType: "video",
-          mediaItem: v,
-        };
-      }
-
-      default:
-        return { text: `[未知消息类型 ${item.type}]`, msgType: "unknown" };
-    }
-  }
   return null;
 }
 
@@ -805,6 +531,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
     try {
       await sendTextMessage(activeAccount.baseUrl, activeAccount.token, sender_id, text, contextToken);
+      appendLogLine("wechat-channel", "info", "outbound_reply", {
+        sender_id,
+        text,
+      });
       return { content: [{ type: "text" as const, text: "sent" }] };
     } catch (err) {
       return { content: [{ type: "text" as const, text: `send failed: ${String(err)}` }] };
@@ -831,6 +561,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         activeAccount.baseUrl, activeAccount.token,
         sender_id, imageBuffer, contextToken,
       );
+      appendLogLine("wechat-channel", "info", "outbound_image", {
+        sender_id,
+        file_path,
+      });
       return { content: [{ type: "text" as const, text: "image sent" }] };
     } catch (err) {
       return { content: [{ type: "text" as const, text: `image send failed: ${String(err)}` }] };
@@ -890,12 +624,12 @@ async function startPolling(account: AccountData): Promise<never> {
         const extracted = extractContent(msg);
         if (!extracted) continue;
 
-        const senderId = msg.from_user_id ?? "unknown";
-        const groupId = msg.group_id;
+        const senderId = normalizeWechatId(msg.from_user_id) || "unknown";
+        const groupId = normalizeWechatId(msg.group_id);
         const isGroup = Boolean(groupId);
 
         // Cache context token: group messages key by group_id, DMs by sender_id
-        const contextKey = groupId ?? senderId;
+        const contextKey = isGroup ? (groupId as string) : senderId;
         if (msg.context_token) {
           cacheContextToken(contextKey, msg.context_token);
           // In group chats also cache by sender_id so Claude can refer back
@@ -908,7 +642,16 @@ async function startPolling(account: AccountData): Promise<never> {
         const canReply = Boolean(getCachedContextToken(contextKey));
 
         const senderShort = senderId.split("@")[0] || senderId;
-        log(`收到${isGroup ? "群" : "私"}消息 [${extracted.msgType}]: from=${senderShort}${isGroup ? ` group=${groupId}` : ""} can_reply=${canReply} "${extracted.text.slice(0, 60)}"`);
+        appendLogLine("wechat-channel", "info", "inbound_message", {
+          sender_id: senderId,
+          sender: senderShort,
+          is_group: isGroup,
+          group_id: groupId ?? null,
+          msg_type: extracted.msgType,
+          can_reply: canReply,
+          text: extracted.text,
+        });
+        log(`收到${isGroup ? "群" : "私"}消息 [${extracted.msgType}]: from=${senderShort}${isGroup ? ` group=${groupId}` : ""} can_reply=${canReply}`);
 
         // Show typing indicator only when we can actually reply
         if (canReply && msg.context_token) {

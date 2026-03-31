@@ -5,15 +5,29 @@ var __getProtoOf = Object.getPrototypeOf;
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
+function __accessProp(key) {
+  return this[key];
+}
+var __toESMCache_node;
+var __toESMCache_esm;
 var __toESM = (mod, isNodeMode, target) => {
+  var canCache = mod != null && typeof mod === "object";
+  if (canCache) {
+    var cache = isNodeMode ? __toESMCache_node ??= new WeakMap : __toESMCache_esm ??= new WeakMap;
+    var cached = cache.get(mod);
+    if (cached)
+      return cached;
+  }
   target = mod != null ? __create(__getProtoOf(mod)) : {};
   const to = isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target;
   for (let key of __getOwnPropNames(mod))
     if (!__hasOwnProp.call(to, key))
       __defProp(to, key, {
-        get: () => mod[key],
+        get: __accessProp.bind(mod, key),
         enumerable: true
       });
+  if (canCache)
+    cache.set(mod, to);
   return to;
 };
 var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
@@ -1037,27 +1051,42 @@ var require_main = __commonJS((exports, module) => {
 });
 
 // setup.ts
-import fs from "fs";
-import path from "path";
+import fs2 from "fs";
+
+// wechat-common.ts
+import fs from "node:fs";
+import path from "node:path";
 var DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 var BOT_TYPE = "3";
 var CREDENTIALS_DIR = path.join(process.env.HOME || "~", ".claude", "channels", "wechat");
 var CREDENTIALS_FILE = path.join(CREDENTIALS_DIR, "account.json");
+var CONTEXT_TOKEN_FILE = path.join(CREDENTIALS_DIR, "context_tokens.json");
+var BRIDGE_STATE_DIR = path.join(process.env.HOME || "~", ".codex-wechat-bridge");
+function ensureCredentialsDir() {
+  fs.mkdirSync(CREDENTIALS_DIR, { recursive: true });
+}
+function saveCredentials(data) {
+  ensureCredentialsDir();
+  fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(data, null, 2), "utf-8");
+  try {
+    fs.chmodSync(CREDENTIALS_FILE, 384);
+  } catch {}
+}
 async function fetchQRCode(baseUrl) {
   const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
-  const url = `${base}ilink/bot/get_bot_qrcode?bot_type=${BOT_TYPE}`;
-  const res = await fetch(url);
+  const url = new URL(`ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent(BOT_TYPE)}`, base);
+  const res = await fetch(url.toString());
   if (!res.ok)
     throw new Error(`QR fetch failed: ${res.status}`);
   return await res.json();
 }
 async function pollQRStatus(baseUrl, qrcode) {
   const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
-  const url = `${base}ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcode)}`;
+  const url = new URL(`ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcode)}`, base);
   const controller = new AbortController;
   const timer = setTimeout(() => controller.abort(), 35000);
   try {
-    const res = await fetch(url, {
+    const res = await fetch(url.toString(), {
       headers: { "iLink-App-ClientVersion": "1" },
       signal: controller.signal
     });
@@ -1073,10 +1102,12 @@ async function pollQRStatus(baseUrl, qrcode) {
     throw err;
   }
 }
+
+// setup.ts
 async function main() {
-  if (fs.existsSync(CREDENTIALS_FILE)) {
+  if (fs2.existsSync(CREDENTIALS_FILE)) {
     try {
-      const existing = JSON.parse(fs.readFileSync(CREDENTIALS_FILE, "utf-8"));
+      const existing = JSON.parse(fs2.readFileSync(CREDENTIALS_FILE, "utf-8"));
       console.log(`\u5DF2\u6709\u4FDD\u5B58\u7684\u8D26\u53F7: ${existing.accountId}`);
       console.log(`\u4FDD\u5B58\u65F6\u95F4: ${existing.savedAt}`);
       console.log();
@@ -1098,6 +1129,9 @@ async function main() {
   console.log(`\u6B63\u5728\u83B7\u53D6\u5FAE\u4FE1\u767B\u5F55\u4E8C\u7EF4\u7801...
 `);
   const qrResp = await fetchQRCode(DEFAULT_BASE_URL);
+  console.log(`\u626B\u7801\u94FE\u63A5\uFF08\u53EF\u590D\u5236\u5230\u6D4F\u89C8\u5668\u6216\u7528"\u4ECE\u76F8\u518C\u9009\u53D6"\u626B\u63CF\uFF09:
+${qrResp.qrcode_img_content}
+`);
   try {
     const qrterm = await Promise.resolve().then(() => __toESM(require_main(), 1));
     await new Promise((resolve) => {
@@ -1106,11 +1140,8 @@ async function main() {
         resolve();
       });
     });
-  } catch {
-    console.log(`\u8BF7\u5728\u6D4F\u89C8\u5668\u4E2D\u6253\u5F00\u6B64\u94FE\u63A5\u626B\u7801: ${qrResp.qrcode_img_content}
-`);
-  }
-  console.log(`\u8BF7\u7528\u5FAE\u4FE1\u626B\u63CF\u4E0A\u65B9\u4E8C\u7EF4\u7801...
+  } catch {}
+  console.log(`\u8BF7\u7528\u5FAE\u4FE1\u626B\u63CF\u4E0A\u65B9\u4E8C\u7EF4\u7801\uFF08\u6216\u590D\u5236\u94FE\u63A5\u5230\u6D4F\u89C8\u5668\u6253\u5F00\uFF09...
 `);
   const deadline = Date.now() + 480000;
   let scannedPrinted = false;
@@ -1145,11 +1176,7 @@ async function main() {
           userId: status.ilink_user_id,
           savedAt: new Date().toISOString()
         };
-        fs.mkdirSync(CREDENTIALS_DIR, { recursive: true });
-        fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(account, null, 2), "utf-8");
-        try {
-          fs.chmodSync(CREDENTIALS_FILE, 384);
-        } catch {}
+        saveCredentials(account);
         console.log(`
 \u2705 \u5FAE\u4FE1\u8FDE\u63A5\u6210\u529F\uFF01`);
         console.log(`   \u8D26\u53F7 ID: ${account.accountId}`);

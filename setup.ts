@@ -9,65 +9,14 @@
  * The channel server reads them at startup.
  */
 
-import crypto from "node:crypto";
 import fs from "node:fs";
-import path from "node:path";
-
-const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
-const BOT_TYPE = "3";
-const CREDENTIALS_DIR = path.join(
-  process.env.HOME || "~",
-  ".claude",
-  "channels",
-  "wechat",
-);
-const CREDENTIALS_FILE = path.join(CREDENTIALS_DIR, "account.json");
-
-interface QRCodeResponse {
-  qrcode: string;
-  qrcode_img_content: string;
-}
-
-interface QRStatusResponse {
-  status: "wait" | "scaned" | "confirmed" | "expired";
-  bot_token?: string;
-  ilink_bot_id?: string;
-  baseurl?: string;
-  ilink_user_id?: string;
-}
-
-async function fetchQRCode(baseUrl: string): Promise<QRCodeResponse> {
-  const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
-  const url = `${base}ilink/bot/get_bot_qrcode?bot_type=${BOT_TYPE}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`QR fetch failed: ${res.status}`);
-  return (await res.json()) as QRCodeResponse;
-}
-
-async function pollQRStatus(
-  baseUrl: string,
-  qrcode: string,
-): Promise<QRStatusResponse> {
-  const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
-  const url = `${base}ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcode)}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 35_000);
-  try {
-    const res = await fetch(url, {
-      headers: { "iLink-App-ClientVersion": "1" },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error(`QR status failed: ${res.status}`);
-    return (await res.json()) as QRStatusResponse;
-  } catch (err) {
-    clearTimeout(timer);
-    if (err instanceof Error && err.name === "AbortError") {
-      return { status: "wait" };
-    }
-    throw err;
-  }
-}
+import {
+  CREDENTIALS_FILE,
+  DEFAULT_BASE_URL,
+  fetchQRCode,
+  pollQRStatus,
+  saveCredentials,
+} from "./wechat-common.ts";
 
 async function main() {
   // Check existing credentials
@@ -157,17 +106,7 @@ async function main() {
           savedAt: new Date().toISOString(),
         };
 
-        fs.mkdirSync(CREDENTIALS_DIR, { recursive: true });
-        fs.writeFileSync(
-          CREDENTIALS_FILE,
-          JSON.stringify(account, null, 2),
-          "utf-8",
-        );
-        try {
-          fs.chmodSync(CREDENTIALS_FILE, 0o600);
-        } catch {
-          // best-effort
-        }
+        saveCredentials(account);
 
         console.log(`\n✅ 微信连接成功！`);
         console.log(`   账号 ID: ${account.accountId}`);
