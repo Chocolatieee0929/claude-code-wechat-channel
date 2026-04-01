@@ -85,6 +85,59 @@ type AttachmentContext = {
   extractedTextPath?: string;
 };
 
+const MAX_ATTACHMENT_DOWNLOAD_BYTES = 32 * 1024 * 1024;
+const MAX_ATTACHMENT_EXTRACT_BYTES = 8 * 1024 * 1024;
+const MAX_ATTACHMENT_PROMPT_CHARS = 20_000;
+const TEXT_ATTACHMENT_EXTENSIONS = new Set([
+  ".txt",
+  ".md",
+  ".csv",
+  ".json",
+  ".xml",
+  ".html",
+  ".htm",
+  ".yaml",
+  ".yml",
+]);
+
+function previewSensitiveValue(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  if (value.length <= 16) return value;
+  return `${value.slice(0, 8)}...${value.slice(-8)} (len=${value.length})`;
+}
+
+function sanitizeFileItemForLog(fileItem?: FileItem): Record<string, unknown> | null {
+  if (!fileItem) return null;
+  const raw = fileItem as Record<string, unknown>;
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === "media" && value && typeof value === "object") {
+      sanitized[key] = sanitizeFileItemForLog(value as FileItem);
+    } else if (key === "aes_key" || key === "encrypt_query_param" || key === "full_url") {
+      sanitized[key] = previewSensitiveValue(value);
+    } else {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized;
+}
+
+function getFileMediaDownloadInfo(fileItem: FileItem): {
+  aesKey?: string;
+  cdnUrl?: string;
+  encryptQueryParam?: string;
+  fullUrl?: string;
+  mediaId?: string;
+} {
+  return {
+    aesKey: fileItem.aes_key || fileItem.media?.aes_key,
+    cdnUrl: fileItem.cdn_url || fileItem.media?.cdn_url,
+    encryptQueryParam: fileItem.encrypt_query_param || fileItem.media?.encrypt_query_param,
+    fullUrl: fileItem.media?.full_url,
+    mediaId: fileItem.media_id || fileItem.media?.media_id,
+  };
+}
+
 
 function log(msg: string) {
   appendLogLine("codex-bridge", "info", msg);
@@ -412,6 +465,10 @@ function sanitizeFilename(name: string): string {
   return name.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 120) || "attachment";
 }
 
+function getAttachmentExtension(fileName: string): string {
+  return path.extname(fileName).toLowerCase();
+}
+
 function getAttachmentsDir(chatKey: string): string {
   const dir = path.join(
     BRIDGE_STATE_DIR,
@@ -487,6 +544,32 @@ function extractDocxTextFromBuffer(buffer: Buffer, fileName: string): string {
   }
 }
 
+function extractPlainTextFromBuffer(buffer: Buffer): string {
+  return buffer.toString("utf-8").replace(/^\uFEFF/, "").trim();
+}
+
+function extractAttachmentText(buffer: Buffer, fileName: string): string | null {
+  const ext = getAttachmentExtension(fileName);
+  if (ext === ".docx") {
+    return extractDocxTextFromBuffer(buffer, path.basename(fileName));
+  }
+  if (TEXT_ATTACHMENT_EXTENSIONS.has(ext)) {
+    return extractPlainTextFromBuffer(buffer);
+  }
+  return null;
+}
+
+function describeAttachmentCapability(fileName: string): string {
+  const ext = getAttachmentExtension(fileName);
+  if (ext === ".docx") {
+    return "支持自动提取 docx 正文。";
+  }
+  if (TEXT_ATTACHMENT_EXTENSIONS.has(ext)) {
+    return `支持自动读取 ${ext || "文本"} 文件内容。`;
+  }
+  return "当前不会自动解析该格式正文，但已将原始文件路径提供给 Codex。";
+}
+
 async function buildAttachmentContext(
   chatKey: string,
   extracted: ExtractedContent,
@@ -497,81 +580,91 @@ async function buildAttachmentContext(
   }
 
   const fileName = fileItem.file_name;
-  const lowerName = fileName.toLowerCase();
-  if (!lowerName.endsWith(".docx")) {
-    appendLogLine("codex-bridge", "info", "attachment_skipped", {
-      file_name: fileName,
-      reason: "unsupported_extension",
-      item_keys: Object.keys(fileItem),
-    });
-    return {
-      summary: `用户发送了文件 ${fileName}，当前桥接仅自动提取 .docx 正文。`,
-    };
-  }
-
-  if ((!fileItem.cdn_url && !fileItem.encrypt_query_param) || !fileItem.aes_key) {
+  const mediaInfo = getFileMediaDownloadInfo(fileItem);
+  if ((!mediaInfo.cdnUrl && !mediaInfo.encryptQueryParam && !mediaInfo.fullUrl) || !mediaInfo.aesKey) {
     appendLogLine("codex-bridge", "error", "attachment_missing_fields", {
       file_name: fileName,
-      has_cdn_url: Boolean(fileItem.cdn_url),
-      has_encrypt_query_param: Boolean(fileItem.encrypt_query_param),
-      has_aes_key: Boolean(fileItem.aes_key),
-      has_media_id: Boolean(fileItem.media_id),
+      has_cdn_url: Boolean(mediaInfo.cdnUrl),
+      has_encrypt_query_param: Boolean(mediaInfo.encryptQueryParam),
+      has_full_url: Boolean(mediaInfo.fullUrl),
+      has_aes_key: Boolean(mediaInfo.aesKey),
+      has_media_id: Boolean(mediaInfo.mediaId),
       file_size: fileItem.file_size ?? null,
       item_keys: Object.keys(fileItem),
     });
     return {
-      summary: `用户发送了 docx 文件 ${fileName}，但微信未提供完整下载信息。`,
+      summary: `用户发送了文件 ${fileName}，但微信未提供完整下载信息。${describeAttachmentCapability(fileName)}`,
     };
   }
 
-  if ((fileItem.file_size || 0) > 8 * 1024 * 1024) {
+  if ((fileItem.file_size || 0) > MAX_ATTACHMENT_DOWNLOAD_BYTES) {
     appendLogLine("codex-bridge", "info", "attachment_skipped", {
       file_name: fileName,
       reason: "file_too_large",
       file_size: fileItem.file_size ?? null,
     });
     return {
-      summary: `用户发送了 docx 文件 ${fileName}，但文件超过 8 MB，当前不会自动提取全文。`,
+      summary: `用户发送了文件 ${fileName}，但文件超过 ${Math.floor(MAX_ATTACHMENT_DOWNLOAD_BYTES / (1024 * 1024))} MB，当前不会自动下载。`,
     };
   }
 
   try {
     const buffer = await downloadAndDecryptMedia({
-      cdnUrl: fileItem.cdn_url,
-      encryptQueryParam: fileItem.encrypt_query_param,
-    }, fileItem.aes_key);
-    const extractedText = extractDocxTextFromBuffer(buffer, path.basename(fileName));
+      cdnUrl: mediaInfo.fullUrl || mediaInfo.cdnUrl,
+      encryptQueryParam: mediaInfo.encryptQueryParam,
+    }, mediaInfo.aesKey as string);
+    const shouldExtractText = buffer.length <= MAX_ATTACHMENT_EXTRACT_BYTES;
+    const extractedText = shouldExtractText
+      ? extractAttachmentText(buffer, fileName)
+      : null;
     const saved = saveAttachmentFiles({
       chatKey,
       fileName,
       buffer,
       extractedText: extractedText || undefined,
     });
+    appendLogLine("codex-bridge", "info", "attachment_processed", {
+      file_name: fileName,
+      file_size: fileItem.file_size ?? buffer.length,
+      saved_file_path: saved.savedFilePath,
+      extracted_text_path: saved.extractedTextPath ?? null,
+      extracted: Boolean(extractedText),
+      extraction_skipped_for_size: !shouldExtractText,
+      extension: getAttachmentExtension(fileName) || null,
+    });
+
+    if (!shouldExtractText) {
+      return {
+        summary: `用户发送了文件 ${fileName}，已保存到本地 ${saved.savedFilePath}，但文件超过 ${Math.floor(MAX_ATTACHMENT_EXTRACT_BYTES / (1024 * 1024))} MB，当前不会自动提取正文。`,
+        savedFilePath: saved.savedFilePath,
+      };
+    }
     if (!extractedText) {
       return {
-        summary: `用户发送了 docx 文件 ${fileName}，已保存到本地 ${saved.savedFilePath}，但没有提取到正文文本。`,
+        summary: `用户发送了文件 ${fileName}，已保存到本地 ${saved.savedFilePath}。${describeAttachmentCapability(fileName)}`,
         savedFilePath: saved.savedFilePath,
       };
     }
     return {
-      summary: `用户发送了 docx 文件 ${fileName}，已保存到本地 ${saved.savedFilePath} 并自动提取正文。`,
-      extractedText: extractedText.slice(0, 20_000),
+      summary: `用户发送了文件 ${fileName}，已保存到本地 ${saved.savedFilePath} 并自动提取可读正文。`,
+      extractedText: extractedText.slice(0, MAX_ATTACHMENT_PROMPT_CHARS),
       savedFilePath: saved.savedFilePath,
       extractedTextPath: saved.extractedTextPath,
     };
   } catch (err) {
     appendLogLine("codex-bridge", "error", "attachment_extract_failed", {
       file_name: fileName,
-      has_cdn_url: Boolean(fileItem.cdn_url),
-      has_encrypt_query_param: Boolean(fileItem.encrypt_query_param),
-      has_aes_key: Boolean(fileItem.aes_key),
-      has_media_id: Boolean(fileItem.media_id),
+      has_cdn_url: Boolean(mediaInfo.cdnUrl),
+      has_encrypt_query_param: Boolean(mediaInfo.encryptQueryParam),
+      has_full_url: Boolean(mediaInfo.fullUrl),
+      has_aes_key: Boolean(mediaInfo.aesKey),
+      has_media_id: Boolean(mediaInfo.mediaId),
       file_size: fileItem.file_size ?? null,
       item_keys: Object.keys(fileItem),
       error: String(err),
     });
     return {
-      summary: `用户发送了 docx 文件 ${fileName}，但提取失败：${String(err)}`.slice(0, 300),
+      summary: `用户发送了文件 ${fileName}，但处理失败：${String(err)}`.slice(0, 300),
     };
   }
 }
@@ -1118,6 +1211,15 @@ async function startPolling(account: AccountData): Promise<never> {
         const extracted = extractContent(msg);
         if (!extracted) continue;
         const fileItem = getFirstFileItem(msg);
+        if (extracted.msgType === "file") {
+          appendLogLine("codex-bridge", "info", "wechat_file_item_raw", {
+            from_user_id: msg.from_user_id ?? null,
+            group_id: msg.group_id ?? null,
+            context_token_present: Boolean(msg.context_token),
+            item_list_length: msg.item_list?.length ?? 0,
+            file_item: sanitizeFileItemForLog(fileItem),
+          });
+        }
 
         const senderId = normalizeWechatId(msg.from_user_id) || "unknown";
         const groupId = normalizeWechatId(msg.group_id);

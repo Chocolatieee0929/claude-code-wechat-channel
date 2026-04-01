@@ -77,6 +77,14 @@ export interface VoiceItem {
   duration_ms?: number;
 }
 
+export interface MediaRef {
+  aes_key?: string;
+  cdn_url?: string;
+  encrypt_query_param?: string;
+  full_url?: string;
+  media_id?: string;
+}
+
 export interface FileItem {
   file_name?: string;
   file_size?: number;
@@ -84,6 +92,7 @@ export interface FileItem {
   cdn_url?: string;
   encrypt_query_param?: string;
   media_id?: string;
+  media?: MediaRef;
 }
 
 export interface VideoItem {
@@ -138,7 +147,11 @@ export function normalizeWechatId(value?: string | null): string | undefined {
 }
 
 export function decryptAesEcb(data: Buffer, keyBase64: string): Buffer {
-  const key = Buffer.from(keyBase64, "base64");
+  const base64Decoded = Buffer.from(keyBase64, "base64");
+  const decodedText = base64Decoded.toString("utf-8").trim();
+  const key = /^[0-9a-fA-F]{32}$/.test(decodedText)
+    ? Buffer.from(decodedText, "hex")
+    : base64Decoded;
   const decipher = crypto.createDecipheriv("aes-128-ecb", key, null);
   decipher.setAutoPadding(true);
   return Buffer.concat([decipher.update(data), decipher.final()]);

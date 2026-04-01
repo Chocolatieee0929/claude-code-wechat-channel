@@ -119,7 +119,7 @@ Codex 会话命令：
 - **协议**: 基于 MCP (Model Context Protocol) 的 Channel 扩展
 - **Codex 集成**: 通过本地 `codex exec` 非交互调用实现自动回复
 - **日志**: 详细会话内容记录在 `~/.codex-wechat-bridge/logs/` 下的 JSONL 日志文件
-- **附件处理**: Codex 模式会将收到的 `.docx` 保存到 `~/.codex-wechat-bridge/attachments/`，并自动提取正文供模型参考
+- **附件处理**: Codex 模式会将可下载附件保存到 `~/.codex-wechat-bridge/attachments/`；其中 `.docx`、`.txt`、`.md`、`.csv`、`.json`、`.xml`、`.html`、`.yaml`、`.yml` 会自动提取正文供模型参考，其他格式至少会把本地文件路径交给 Codex
 - **附件日志**: 日志只记录附件文件名与保存路径，不记录附件正文
 - **文件协议调试**: 当前已兼容 `cdn_url` 和 `encrypt_query_param` 两种媒体引用字段，并会记录附件元信息键名用于排查微信文件协议差异
 
@@ -131,6 +131,7 @@ Codex 会话命令：
 - 如需允许 Codex 修改仓库，请显式设置 `CODEX_BRIDGE_SANDBOX=workspace-write` 或更高权限
 - 微信登录凭据仍保留在 `~/.claude/channels/wechat/`
 - 终端默认只输出摘要；详细消息、回复和错误会写入 `~/.codex-wechat-bridge/logs/wechat-channel.log` 或 `~/.codex-wechat-bridge/logs/codex-bridge.log`
+- 附件下载默认上限为 32 MB，正文自动提取默认上限为 8 MB
 - 微信 ClawBot 目前仅支持 iOS 最新版
 - 每个 ClawBot 只能连接一个 agent 实例
 

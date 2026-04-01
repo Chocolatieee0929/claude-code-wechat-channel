@@ -1082,7 +1082,9 @@ function normalizeWechatId(value) {
   return normalized ? normalized : undefined;
 }
 function decryptAesEcb(data, keyBase64) {
-  const key = Buffer.from(keyBase64, "base64");
+  const base64Decoded = Buffer.from(keyBase64, "base64");
+  const decodedText = base64Decoded.toString("utf-8").trim();
+  const key = /^[0-9a-fA-F]{32}$/.test(decodedText) ? Buffer.from(decodedText, "hex") : base64Decoded;
   const decipher = crypto.createDecipheriv("aes-128-ecb", key, null);
   decipher.setAutoPadding(true);
   return Buffer.concat([decipher.update(data), decipher.final()]);
@@ -1312,6 +1314,52 @@ var CODEX_MODELS_CACHE_FILE = path4.join(process.env.HOME || "~", ".codex", "mod
 var MAX_CONSECUTIVE_FAILURES = 3;
 var BACKOFF_DELAY_MS = 30000;
 var RETRY_DELAY_MS = 2000;
+var MAX_ATTACHMENT_DOWNLOAD_BYTES = 32 * 1024 * 1024;
+var MAX_ATTACHMENT_EXTRACT_BYTES = 8 * 1024 * 1024;
+var MAX_ATTACHMENT_PROMPT_CHARS = 20000;
+var TEXT_ATTACHMENT_EXTENSIONS = new Set([
+  ".txt",
+  ".md",
+  ".csv",
+  ".json",
+  ".xml",
+  ".html",
+  ".htm",
+  ".yaml",
+  ".yml"
+]);
+function previewSensitiveValue(value) {
+  if (typeof value !== "string")
+    return value;
+  if (value.length <= 16)
+    return value;
+  return `${value.slice(0, 8)}...${value.slice(-8)} (len=${value.length})`;
+}
+function sanitizeFileItemForLog(fileItem) {
+  if (!fileItem)
+    return null;
+  const raw = fileItem;
+  const sanitized = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === "media" && value && typeof value === "object") {
+      sanitized[key] = sanitizeFileItemForLog(value);
+    } else if (key === "aes_key" || key === "encrypt_query_param" || key === "full_url") {
+      sanitized[key] = previewSensitiveValue(value);
+    } else {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized;
+}
+function getFileMediaDownloadInfo(fileItem) {
+  return {
+    aesKey: fileItem.aes_key || fileItem.media?.aes_key,
+    cdnUrl: fileItem.cdn_url || fileItem.media?.cdn_url,
+    encryptQueryParam: fileItem.encrypt_query_param || fileItem.media?.encrypt_query_param,
+    fullUrl: fileItem.media?.full_url,
+    mediaId: fileItem.media_id || fileItem.media?.media_id
+  };
+}
 function log(msg) {
   appendLogLine("codex-bridge", "info", msg);
   process.stderr.write(`[codex-bridge] ${msg}
@@ -1569,6 +1617,9 @@ function xmlToPlainText(xml) {
 function sanitizeFilename(name) {
   return name.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 120) || "attachment";
 }
+function getAttachmentExtension(fileName) {
+  return path4.extname(fileName).toLowerCase();
+}
 function getAttachmentsDir(chatKey) {
   const dir = path4.join(BRIDGE_STATE_DIR, "attachments", sanitizeFilename(chatKey));
   fs4.mkdirSync(dir, { recursive: true });
@@ -1623,83 +1674,114 @@ function extractDocxTextFromBuffer(buffer, fileName) {
     rmSync(tempDir, { recursive: true, force: true });
   }
 }
+function extractPlainTextFromBuffer(buffer) {
+  return buffer.toString("utf-8").replace(/^\uFEFF/, "").trim();
+}
+function extractAttachmentText(buffer, fileName) {
+  const ext = getAttachmentExtension(fileName);
+  if (ext === ".docx") {
+    return extractDocxTextFromBuffer(buffer, path4.basename(fileName));
+  }
+  if (TEXT_ATTACHMENT_EXTENSIONS.has(ext)) {
+    return extractPlainTextFromBuffer(buffer);
+  }
+  return null;
+}
+function describeAttachmentCapability(fileName) {
+  const ext = getAttachmentExtension(fileName);
+  if (ext === ".docx") {
+    return "\u652F\u6301\u81EA\u52A8\u63D0\u53D6 docx \u6B63\u6587\u3002";
+  }
+  if (TEXT_ATTACHMENT_EXTENSIONS.has(ext)) {
+    return `\u652F\u6301\u81EA\u52A8\u8BFB\u53D6 ${ext || "\u6587\u672C"} \u6587\u4EF6\u5185\u5BB9\u3002`;
+  }
+  return "\u5F53\u524D\u4E0D\u4F1A\u81EA\u52A8\u89E3\u6790\u8BE5\u683C\u5F0F\u6B63\u6587\uFF0C\u4F46\u5DF2\u5C06\u539F\u59CB\u6587\u4EF6\u8DEF\u5F84\u63D0\u4F9B\u7ED9 Codex\u3002";
+}
 async function buildAttachmentContext(chatKey, extracted, fileItem) {
   if (extracted.msgType !== "file" || !fileItem?.file_name) {
     return null;
   }
   const fileName = fileItem.file_name;
-  const lowerName = fileName.toLowerCase();
-  if (!lowerName.endsWith(".docx")) {
-    appendLogLine("codex-bridge", "info", "attachment_skipped", {
-      file_name: fileName,
-      reason: "unsupported_extension",
-      item_keys: Object.keys(fileItem)
-    });
-    return {
-      summary: `\u7528\u6237\u53D1\u9001\u4E86\u6587\u4EF6 ${fileName}\uFF0C\u5F53\u524D\u6865\u63A5\u4EC5\u81EA\u52A8\u63D0\u53D6 .docx \u6B63\u6587\u3002`
-    };
-  }
-  if (!fileItem.cdn_url && !fileItem.encrypt_query_param || !fileItem.aes_key) {
+  const mediaInfo = getFileMediaDownloadInfo(fileItem);
+  if (!mediaInfo.cdnUrl && !mediaInfo.encryptQueryParam && !mediaInfo.fullUrl || !mediaInfo.aesKey) {
     appendLogLine("codex-bridge", "error", "attachment_missing_fields", {
       file_name: fileName,
-      has_cdn_url: Boolean(fileItem.cdn_url),
-      has_encrypt_query_param: Boolean(fileItem.encrypt_query_param),
-      has_aes_key: Boolean(fileItem.aes_key),
-      has_media_id: Boolean(fileItem.media_id),
+      has_cdn_url: Boolean(mediaInfo.cdnUrl),
+      has_encrypt_query_param: Boolean(mediaInfo.encryptQueryParam),
+      has_full_url: Boolean(mediaInfo.fullUrl),
+      has_aes_key: Boolean(mediaInfo.aesKey),
+      has_media_id: Boolean(mediaInfo.mediaId),
       file_size: fileItem.file_size ?? null,
       item_keys: Object.keys(fileItem)
     });
     return {
-      summary: `\u7528\u6237\u53D1\u9001\u4E86 docx \u6587\u4EF6 ${fileName}\uFF0C\u4F46\u5FAE\u4FE1\u672A\u63D0\u4F9B\u5B8C\u6574\u4E0B\u8F7D\u4FE1\u606F\u3002`
+      summary: `\u7528\u6237\u53D1\u9001\u4E86\u6587\u4EF6 ${fileName}\uFF0C\u4F46\u5FAE\u4FE1\u672A\u63D0\u4F9B\u5B8C\u6574\u4E0B\u8F7D\u4FE1\u606F\u3002${describeAttachmentCapability(fileName)}`
     };
   }
-  if ((fileItem.file_size || 0) > 8388608) {
+  if ((fileItem.file_size || 0) > MAX_ATTACHMENT_DOWNLOAD_BYTES) {
     appendLogLine("codex-bridge", "info", "attachment_skipped", {
       file_name: fileName,
       reason: "file_too_large",
       file_size: fileItem.file_size ?? null
     });
     return {
-      summary: `\u7528\u6237\u53D1\u9001\u4E86 docx \u6587\u4EF6 ${fileName}\uFF0C\u4F46\u6587\u4EF6\u8D85\u8FC7 8 MB\uFF0C\u5F53\u524D\u4E0D\u4F1A\u81EA\u52A8\u63D0\u53D6\u5168\u6587\u3002`
+      summary: `\u7528\u6237\u53D1\u9001\u4E86\u6587\u4EF6 ${fileName}\uFF0C\u4F46\u6587\u4EF6\u8D85\u8FC7 ${Math.floor(MAX_ATTACHMENT_DOWNLOAD_BYTES / 1048576)} MB\uFF0C\u5F53\u524D\u4E0D\u4F1A\u81EA\u52A8\u4E0B\u8F7D\u3002`
     };
   }
   try {
     const buffer = await downloadAndDecryptMedia({
-      cdnUrl: fileItem.cdn_url,
-      encryptQueryParam: fileItem.encrypt_query_param
-    }, fileItem.aes_key);
-    const extractedText = extractDocxTextFromBuffer(buffer, path4.basename(fileName));
+      cdnUrl: mediaInfo.fullUrl || mediaInfo.cdnUrl,
+      encryptQueryParam: mediaInfo.encryptQueryParam
+    }, mediaInfo.aesKey);
+    const shouldExtractText = buffer.length <= MAX_ATTACHMENT_EXTRACT_BYTES;
+    const extractedText = shouldExtractText ? extractAttachmentText(buffer, fileName) : null;
     const saved = saveAttachmentFiles({
       chatKey,
       fileName,
       buffer,
       extractedText: extractedText || undefined
     });
+    appendLogLine("codex-bridge", "info", "attachment_processed", {
+      file_name: fileName,
+      file_size: fileItem.file_size ?? buffer.length,
+      saved_file_path: saved.savedFilePath,
+      extracted_text_path: saved.extractedTextPath ?? null,
+      extracted: Boolean(extractedText),
+      extraction_skipped_for_size: !shouldExtractText,
+      extension: getAttachmentExtension(fileName) || null
+    });
+    if (!shouldExtractText) {
+      return {
+        summary: `\u7528\u6237\u53D1\u9001\u4E86\u6587\u4EF6 ${fileName}\uFF0C\u5DF2\u4FDD\u5B58\u5230\u672C\u5730 ${saved.savedFilePath}\uFF0C\u4F46\u6587\u4EF6\u8D85\u8FC7 ${Math.floor(MAX_ATTACHMENT_EXTRACT_BYTES / 1048576)} MB\uFF0C\u5F53\u524D\u4E0D\u4F1A\u81EA\u52A8\u63D0\u53D6\u6B63\u6587\u3002`,
+        savedFilePath: saved.savedFilePath
+      };
+    }
     if (!extractedText) {
       return {
-        summary: `\u7528\u6237\u53D1\u9001\u4E86 docx \u6587\u4EF6 ${fileName}\uFF0C\u5DF2\u4FDD\u5B58\u5230\u672C\u5730 ${saved.savedFilePath}\uFF0C\u4F46\u6CA1\u6709\u63D0\u53D6\u5230\u6B63\u6587\u6587\u672C\u3002`,
+        summary: `\u7528\u6237\u53D1\u9001\u4E86\u6587\u4EF6 ${fileName}\uFF0C\u5DF2\u4FDD\u5B58\u5230\u672C\u5730 ${saved.savedFilePath}\u3002${describeAttachmentCapability(fileName)}`,
         savedFilePath: saved.savedFilePath
       };
     }
     return {
-      summary: `\u7528\u6237\u53D1\u9001\u4E86 docx \u6587\u4EF6 ${fileName}\uFF0C\u5DF2\u4FDD\u5B58\u5230\u672C\u5730 ${saved.savedFilePath} \u5E76\u81EA\u52A8\u63D0\u53D6\u6B63\u6587\u3002`,
-      extractedText: extractedText.slice(0, 20000),
+      summary: `\u7528\u6237\u53D1\u9001\u4E86\u6587\u4EF6 ${fileName}\uFF0C\u5DF2\u4FDD\u5B58\u5230\u672C\u5730 ${saved.savedFilePath} \u5E76\u81EA\u52A8\u63D0\u53D6\u53EF\u8BFB\u6B63\u6587\u3002`,
+      extractedText: extractedText.slice(0, MAX_ATTACHMENT_PROMPT_CHARS),
       savedFilePath: saved.savedFilePath,
       extractedTextPath: saved.extractedTextPath
     };
   } catch (err) {
     appendLogLine("codex-bridge", "error", "attachment_extract_failed", {
       file_name: fileName,
-      has_cdn_url: Boolean(fileItem.cdn_url),
-      has_encrypt_query_param: Boolean(fileItem.encrypt_query_param),
-      has_aes_key: Boolean(fileItem.aes_key),
-      has_media_id: Boolean(fileItem.media_id),
+      has_cdn_url: Boolean(mediaInfo.cdnUrl),
+      has_encrypt_query_param: Boolean(mediaInfo.encryptQueryParam),
+      has_full_url: Boolean(mediaInfo.fullUrl),
+      has_aes_key: Boolean(mediaInfo.aesKey),
+      has_media_id: Boolean(mediaInfo.mediaId),
       file_size: fileItem.file_size ?? null,
       item_keys: Object.keys(fileItem),
       error: String(err)
     });
     return {
-      summary: `\u7528\u6237\u53D1\u9001\u4E86 docx \u6587\u4EF6 ${fileName}\uFF0C\u4F46\u63D0\u53D6\u5931\u8D25\uFF1A${String(err)}`.slice(0, 300)
+      summary: `\u7528\u6237\u53D1\u9001\u4E86\u6587\u4EF6 ${fileName}\uFF0C\u4F46\u5904\u7406\u5931\u8D25\uFF1A${String(err)}`.slice(0, 300)
     };
   }
 }
@@ -2113,6 +2195,15 @@ async function startPolling(account) {
         if (!extracted)
           continue;
         const fileItem = getFirstFileItem(msg);
+        if (extracted.msgType === "file") {
+          appendLogLine("codex-bridge", "info", "wechat_file_item_raw", {
+            from_user_id: msg.from_user_id ?? null,
+            group_id: msg.group_id ?? null,
+            context_token_present: Boolean(msg.context_token),
+            item_list_length: msg.item_list?.length ?? 0,
+            file_item: sanitizeFileItemForLog(fileItem)
+          });
+        }
         const senderId = normalizeWechatId(msg.from_user_id) || "unknown";
         const groupId = normalizeWechatId(msg.group_id);
         const isGroup = Boolean(groupId);
